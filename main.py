@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import ctypes
+from ctypes import wintypes
 import re
 import sys
 import threading
@@ -18,10 +19,55 @@ from overlay_ui import (
     HOTKEY_COPY_ANSWER,
     HOTKEY_FORCE_SCAN,
     HOTKEY_SELECT_REGION,
+    HOTKEY_TOGGLE_HUD,
     HOTKEY_TOGGLE_PAUSE,
     HighlightOverlay,
     RegionSelector,
+    broadcast_show_hud,
+    clamp_point_to_screens,
 )
+
+ERROR_ALREADY_EXISTS = 183
+SINGLE_INSTANCE_MUTEX_NAME = "Local\\AsistentePantallaIA_SingleInstance_v1"
+_INSTANCE_MUTEX_HANDLE = None
+
+
+def _acquire_single_instance_lock() -> bool:
+    """Evita múltiples instancias ocultas de pythonw.exe; si ya está abierto, pide mostrar su HUD."""
+    global _INSTANCE_MUTEX_HANDLE
+    try:
+        kernel32 = ctypes.windll.kernel32
+        create_mutex = kernel32.CreateMutexW
+        create_mutex.argtypes = [wintypes.LPVOID, wintypes.BOOL, wintypes.LPCWSTR]
+        create_mutex.restype = wintypes.HANDLE
+        get_last_error = kernel32.GetLastError
+        get_last_error.argtypes = []
+        get_last_error.restype = wintypes.DWORD
+
+        handle = create_mutex(None, False, SINGLE_INSTANCE_MUTEX_NAME)
+        if not handle:
+            return True
+        if get_last_error() == ERROR_ALREADY_EXISTS:
+            kernel32.CloseHandle(wintypes.HANDLE(handle))
+            return False
+        _INSTANCE_MUTEX_HANDLE = handle
+        return True
+    except Exception:
+        return True
+
+
+def _region_intersects_monitors(rect: tuple[int, int, int, int], monitors: list[MonitorInfo]) -> bool:
+    rx, ry, rw, rh = rect
+    if rw < 20 or rh < 20:
+        return False
+    for m in monitors:
+        ix1 = max(rx, m.left)
+        iy1 = max(ry, m.top)
+        ix2 = min(rx + rw, m.left + m.width)
+        iy2 = min(ry + rh, m.top + m.height)
+        if (ix2 - ix1) >= 40 and (iy2 - iy1) >= 30:
+            return True
+    return False
 
 
 def _enable_dpi_awareness() -> None:
@@ -291,9 +337,18 @@ class AssistantController:
         self.selector = RegionSelector()
         self.hud = FloatingHUD()
 
-        # Determine initial watch region
+        # Determine initial watch region (fall back to primary monitor if saved region is off-screen)
+        saved_rect: tuple[int, int, int, int] | None = None
         if self.config.watch_region and len(self.config.watch_region) == 4:
-            initial_rect = tuple(int(v) for v in self.config.watch_region)
+            candidate = tuple(int(v) for v in self.config.watch_region)
+            if _region_intersects_monitors(candidate, self.monitors):
+                saved_rect = candidate
+            else:
+                self.config.watch_region = None
+                self.config.save()
+
+        if saved_rect is not None:
+            initial_rect = saved_rect
             self.overlay.set_custom_region_outline(initial_rect)
             self.hud.set_zone_text(f"Región ({initial_rect[2]}x{initial_rect[3]})")
         else:
@@ -304,21 +359,25 @@ class AssistantController:
 
         self.hud.set_think_mode(self.config.think_mode)
         self.hud.set_model_label(self.config.model)
+        self.hud.adjustSize()
 
-        # Position HUD at top-right of primary screen (or saved position)
+        # Position HUD at top-right of primary screen (or saved position clamped to connected screens)
         if self.config.hud_pos and len(self.config.hud_pos) == 2:
-            self.hud.move(QPoint(int(self.config.hud_pos[0]), int(self.config.hud_pos[1])))
+            raw_pt = QPoint(int(self.config.hud_pos[0]), int(self.config.hud_pos[1]))
+            safe_pt = clamp_point_to_screens(raw_pt, self.hud.size())
+            self.hud.move(safe_pt)
+            if [safe_pt.x(), safe_pt.y()] != self.config.hud_pos:
+                self.config.hud_pos = [safe_pt.x(), safe_pt.y()]
+                self.config.save()
         else:
-            prim = app.primaryScreen()
-            if prim:
-                geo = prim.availableGeometry()
-                self.hud.move(geo.right() - self.hud.width() - 24, geo.top() + 24)
+            self._place_hud_default(save=False)
 
         self.worker = ScreenWatcherThread(self.config, initial_rect)
         self._connect_signals()
+        self._connect_screen_signals()
 
         # Global Windows hotkeys (work while browser is focused)
-        self.hotkey_filter = GlobalHotkeyFilter(self._on_global_hotkey)
+        self.hotkey_filter = GlobalHotkeyFilter(self._on_global_hotkey, self.reveal_hud)
         self.hotkey_filter.register_all()
         self.app.installNativeEventFilter(self.hotkey_filter)
 
@@ -328,6 +387,7 @@ class AssistantController:
         self.worker.highlights_cleared.connect(self.overlay.clear_highlights)
         self.worker.results_updated.connect(self._on_results_updated)
 
+        self.hud.toggle_hud_requested.connect(self.toggle_hud_visibility)
         self.hud.toggle_pause_requested.connect(self.toggle_pause)
         self.hud.select_region_requested.connect(self.start_region_selection)
         self.hud.cycle_monitor_requested.connect(self.cycle_full_monitor)
@@ -341,9 +401,50 @@ class AssistantController:
         self.selector.region_selected.connect(self._on_region_selected)
         self.selector.cancelled.connect(self._on_region_cancelled)
 
+    def _connect_screen_signals(self) -> None:
+        self.app.screenAdded.connect(self._on_screen_added)
+        self.app.screenRemoved.connect(lambda _scr: self._on_screens_changed())
+        for scr in self.app.screens():
+            scr.geometryChanged.connect(lambda _rect: self._on_screens_changed())
+            scr.availableGeometryChanged.connect(lambda _rect: self._on_screens_changed())
+
+    def _on_screen_added(self, scr) -> None:
+        scr.geometryChanged.connect(lambda _rect: self._on_screens_changed())
+        scr.availableGeometryChanged.connect(lambda _rect: self._on_screens_changed())
+        self._on_screens_changed()
+
+    def _on_screens_changed(self) -> None:
+        self.monitors = list_monitors()
+        self.overlay.sync_geometry()
+        if self.hud.isVisible():
+            self.hud.ensure_on_screen()
+
+    def _place_hud_default(self, save: bool = True) -> None:
+        prim = self.app.primaryScreen() or (self.app.screens()[0] if self.app.screens() else None)
+        if prim:
+            geo = prim.availableGeometry()
+            self.hud.adjustSize()
+            pt = clamp_point_to_screens(
+                QPoint(geo.left() + geo.width() - self.hud.width() - 20, geo.top() + 12),
+                self.hud.size(),
+            )
+            self.hud.move(pt)
+            if save:
+                self.config.hud_pos = [pt.x(), pt.y()]
+                self.config.save()
+
+    def reveal_hud(self) -> None:
+        """Trae la barra flotante de vuelta a la esquina superior derecha si se vuelve a ejecutar el lanzador."""
+        self.hud.expand()
+        self._place_hud_default(save=True)
+        self.hud.show()
+        self.hud.raise_()
+
     def start(self) -> None:
         self.overlay.show()
         self.hud.show()
+        self.hud.ensure_on_screen()
+        self.hud.raise_()
         self.worker.start()
 
     def _on_results_updated(self, items: list[SolvedItem], error: object) -> None:
@@ -351,7 +452,9 @@ class AssistantController:
         self.hud.set_results(items, error if isinstance(error, str) else None)
 
     def _on_global_hotkey(self, hk_id: int) -> None:
-        if hk_id == HOTKEY_TOGGLE_PAUSE:
+        if hk_id == HOTKEY_TOGGLE_HUD:
+            self.toggle_hud_visibility()
+        elif hk_id == HOTKEY_TOGGLE_PAUSE:
             self.toggle_pause()
         elif hk_id == HOTKEY_FORCE_SCAN:
             self.force_scan()
@@ -359,6 +462,14 @@ class AssistantController:
             self.start_region_selection()
         elif hk_id == HOTKEY_COPY_ANSWER:
             self.copy_latest_answer()
+
+    def toggle_hud_visibility(self) -> None:
+        if self.hud.isVisible():
+            self.hud.hide()
+        else:
+            self.hud.show()
+            self.hud.ensure_on_screen()
+            self.hud.raise_()
 
     def copy_latest_answer(self) -> None:
         if not self._latest_items:
@@ -473,6 +584,9 @@ class AssistantController:
 
 def main() -> None:
     _enable_dpi_awareness()
+    if not _acquire_single_instance_lock():
+        broadcast_show_hud()
+        sys.exit(0)
     app = QApplication(sys.argv)
     app.setQuitOnLastWindowClosed(False)
     controller = AssistantController(app)

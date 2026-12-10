@@ -17,6 +17,7 @@ Los atajos funcionan **aunque estés dentro del navegador** sin necesidad de cam
 
 | Botón / Atajo | Función |
 | :--- | :--- |
+| **`F7`** | **Ocultar o volver a mostrar la barra flotante superior** sin detener el asistente |
 | **`F8`** | Pausar o reanudar la vigilancia en tiempo real |
 | **`F9`** | Forzar lectura y análisis inmediato |
 | **`F10`** | Arrastrar con el ratón para elegir solo una zona de cualquier monitor (`ESC` cancela) |

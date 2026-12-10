@@ -9,6 +9,7 @@ from PyQt6.QtCore import (
     QPointF,
     QRect,
     QRectF,
+    QSize,
     QTimer,
     Qt,
     pyqtSignal,
@@ -43,11 +44,69 @@ HOTKEY_TOGGLE_PAUSE = 101   # F8
 HOTKEY_FORCE_SCAN = 102     # F9
 HOTKEY_SELECT_REGION = 103  # F10
 HOTKEY_COPY_ANSWER = 104    # F11
+HOTKEY_TOGGLE_HUD = 105     # F7
 
+VK_F7 = 0x76
 VK_F8 = 0x77
 VK_F9 = 0x78
 VK_F10 = 0x79
 VK_F11 = 0x7A
+
+HWND_BROADCAST = 0xFFFF
+SHOW_HUD_MESSAGE_NAME = "AsistentePantallaIA_ShowHUD_v1"
+
+
+def get_show_hud_message_id() -> int:
+    try:
+        fn = ctypes.windll.user32.RegisterWindowMessageW
+        fn.argtypes = [wintypes.LPCWSTR]
+        fn.restype = wintypes.UINT
+        return int(fn(SHOW_HUD_MESSAGE_NAME))
+    except Exception:
+        return 0
+
+
+def broadcast_show_hud() -> None:
+    msg_id = get_show_hud_message_id()
+    if msg_id:
+        try:
+            post_fn = ctypes.windll.user32.PostMessageW
+            post_fn.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
+            post_fn.restype = wintypes.BOOL
+            post_fn(wintypes.HWND(HWND_BROADCAST), msg_id, 0, 0)
+        except Exception:
+            pass
+
+
+def clamp_point_to_screens(pos: QPoint, size: QSize, margin: int = 6) -> QPoint:
+    """Garantiza que una ventana (pos, size) quede completamente visible dentro de algún monitor conectado."""
+    screens = QApplication.screens()
+    if not screens:
+        return pos
+
+    w = max(40, size.width())
+    h = max(20, size.height())
+    center = QPoint(pos.x() + w // 2, pos.y() + h // 2)
+
+    target_scr = QApplication.screenAt(center) or QApplication.screenAt(pos)
+    if target_scr is None:
+        def _dist_sq(scr) -> int:
+            ag = scr.availableGeometry()
+            cx = max(ag.left(), min(center.x(), ag.left() + ag.width()))
+            cy = max(ag.top(), min(center.y(), ag.top() + ag.height()))
+            return (center.x() - cx) ** 2 + (center.y() - cy) ** 2
+
+        target_scr = min(screens, key=_dist_sq)
+
+    avail = target_scr.availableGeometry()
+    min_x = avail.left() + margin
+    max_x = max(min_x, avail.left() + avail.width() - w - margin)
+    min_y = avail.top() + margin
+    max_y = max(min_y, avail.top() + avail.height() - h - margin)
+
+    clamped_x = max(min_x, min(pos.x(), max_x))
+    clamped_y = max(min_y, min(pos.y(), max_y))
+    return QPoint(clamped_x, clamped_y)
 
 
 def exclude_window_from_capture(widget: QWidget) -> None:
@@ -118,14 +177,17 @@ def logical_to_physical_rect(rect: QRect) -> tuple[int, int, int, int]:
 
 
 class GlobalHotkeyFilter(QAbstractNativeEventFilter):
-    def __init__(self, on_hotkey):
+    def __init__(self, on_hotkey, on_show_hud=None):
         super().__init__()
         self._on_hotkey = on_hotkey
+        self._on_show_hud = on_show_hud
+        self._show_hud_msg = get_show_hud_message_id()
         self._registered: list[int] = []
 
     def register_all(self) -> None:
         user32 = ctypes.windll.user32
         bindings = [
+            (HOTKEY_TOGGLE_HUD, VK_F7),
             (HOTKEY_TOGGLE_PAUSE, VK_F8),
             (HOTKEY_FORCE_SCAN, VK_F9),
             (HOTKEY_SELECT_REGION, VK_F10),
@@ -147,6 +209,9 @@ class GlobalHotkeyFilter(QAbstractNativeEventFilter):
                 msg = wintypes.MSG.from_address(int(message))
                 if msg.message == WM_HOTKEY:
                     self._on_hotkey(int(msg.wParam))
+                elif self._show_hud_msg and msg.message == self._show_hud_msg:
+                    if self._on_show_hud is not None:
+                        self._on_show_hud()
             except Exception:
                 pass
         return False, 0
@@ -211,10 +276,10 @@ class HighlightOverlay(QWidget):
             painter.drawLine(QPointF(x2, y2 - clen), QPointF(x2, y2))
             painter.drawLine(QPointF(x2 - clen, y2), QPointF(x2, y2))
 
-        # Punto más grande y gris oscuro bien visible junto a la respuesta correcta
-        dot_radius = 6.0  # 12 px de diámetro
-        fill_color = QColor(50, 50, 56, 232)
-        halo_color = QColor(235, 235, 240, 190)
+        # Punto pequeño, gris neutro y semitransparente junto a la respuesta correcta
+        dot_radius = 3.2  # ~6.4 px de diámetro
+        fill_color = QColor(120, 120, 128, 95)
+        edge_color = QColor(85, 85, 92, 80)
 
         write_font = QFont("Segoe UI", 11, QFont.Weight.Medium)
         painter.setFont(write_font)
@@ -230,12 +295,12 @@ class HighlightOverlay(QWidget):
                 for lr in log_rects[1:]:
                     union_rect = union_rect.united(lr)
 
-                cx = union_rect.right() + 12.0
+                cx = union_rect.right() + 8.0
                 if cx + dot_radius > self.width() - 6:
-                    cx = max(8.0, union_rect.left() - 12.0)
+                    cx = max(8.0, union_rect.left() - 8.0)
                 cy = union_rect.center().y()
 
-                painter.setPen(QPen(halo_color, 1.4))
+                painter.setPen(QPen(edge_color, 0.7))
                 painter.setBrush(fill_color)
                 painter.drawEllipse(QPointF(cx, cy), dot_radius, dot_radius)
 
@@ -356,6 +421,7 @@ class RegionSelector(QWidget):
 class FloatingHUD(QWidget):
     """Micro-barra flotante muy discreta en gris apagado."""
 
+    toggle_hud_requested = pyqtSignal()
     toggle_pause_requested = pyqtSignal()
     select_region_requested = pyqtSignal()
     cycle_monitor_requested = pyqtSignal()
@@ -381,6 +447,33 @@ class FloatingHUD(QWidget):
     def showEvent(self, event) -> None:
         super().showEvent(event)
         exclude_window_from_capture(self)
+        self.adjustSize()
+        self.ensure_on_screen()
+
+    def ensure_on_screen(self, emit_if_moved: bool = True) -> bool:
+        size = self.size()
+        if size.width() <= 1 or size.height() <= 1:
+            size = self.sizeHint()
+        cur = self.pos()
+        clamped = clamp_point_to_screens(cur, size)
+        if clamped != cur:
+            self.move(clamped)
+            if emit_if_moved:
+                self.position_changed.emit(clamped.x(), clamped.y())
+            return True
+        return False
+
+    def expand(self) -> None:
+        if self._collapsed:
+            self._collapsed = False
+            self.controls_wrap.setVisible(True)
+            self.collapse_btn.setText("–")
+            self._resize_and_clamp()
+
+    def _resize_and_clamp(self) -> None:
+        self.adjustSize()
+        if self.isVisible():
+            self.ensure_on_screen()
 
     def _build_ui(self) -> None:
         outer = QVBoxLayout(self)
@@ -440,6 +533,11 @@ class FloatingHUD(QWidget):
         ctrl_row.setContentsMargins(0, 0, 0, 0)
         ctrl_row.setSpacing(3)
 
+        self.hide_btn = QPushButton("F7")
+        self.hide_btn.setToolTip("Ocultar / Mostrar esta barra sin detener el asistente (F7)")
+        self.hide_btn.clicked.connect(self.toggle_hud_requested.emit)
+        ctrl_row.addWidget(self.hide_btn)
+
         self.pause_btn = QPushButton("F8")
         self.pause_btn.setToolTip("Pausar / Reanudar (F8)")
         self.pause_btn.clicked.connect(self.toggle_pause_requested.emit)
@@ -479,7 +577,7 @@ class FloatingHUD(QWidget):
 
         self.collapse_btn = QPushButton("–")
         self.collapse_btn.setFixedSize(16, 16)
-        self.collapse_btn.setToolTip("Minimizar barra")
+        self.collapse_btn.setToolTip("Minimizar barra (F7 la oculta por completo)")
         self.collapse_btn.clicked.connect(self._toggle_collapse)
         top_row.addWidget(self.collapse_btn)
 
@@ -507,7 +605,7 @@ class FloatingHUD(QWidget):
         if self._collapsed:
             self.answer_box.setVisible(False)
         self.collapse_btn.setText("+" if self._collapsed else "–")
-        self.adjustSize()
+        self._resize_and_clamp()
 
     def set_status(self, state: str, text: str, elapsed_ms: float | None = None) -> None:
         # All muted gray shades (no bright colors)
@@ -520,7 +618,7 @@ class FloatingHUD(QWidget):
         self.status_dot.setStyleSheet(f"color: {tones.get(state, '#787880')}; font-size: 12px;")
         short = "Pausa" if state == "paused" else ("..." if state == "thinking" else "Activo")
         self.status_label.setText(short)
-        self.adjustSize()
+        self._resize_and_clamp()
 
     def set_zone_text(self, text: str) -> None:
         self.screen_btn.setToolTip(f"Zona actual: {text} (clic para cambiar monitor)")
@@ -546,19 +644,19 @@ class FloatingHUD(QWidget):
     def set_results(self, items: list[SolvedItem], error: str | None = None) -> None:
         if self._collapsed:
             self.answer_box.setVisible(False)
-            self.adjustSize()
+            self._resize_and_clamp()
             return
 
         if error:
             self.answer_box.setText(f"err: {error[:55]}")
             self.answer_box.setVisible(True)
-            self.adjustSize()
+            self._resize_and_clamp()
             return
 
         if not items:
             self.answer_box.setText("")
             self.answer_box.setVisible(False)
-            self.adjustSize()
+            self._resize_and_clamp()
             return
 
         # Show concise answer text quietly (especially useful for open questions without options)
@@ -568,7 +666,7 @@ class FloatingHUD(QWidget):
             self.answer_box.setVisible(True)
         else:
             self.answer_box.setVisible(False)
-        self.adjustSize()
+        self._resize_and_clamp()
 
     def mousePressEvent(self, event) -> None:
         if event.button() == Qt.MouseButton.LeftButton:
@@ -582,5 +680,6 @@ class FloatingHUD(QWidget):
     def mouseReleaseEvent(self, event) -> None:
         if self._drag_offset is not None:
             self._drag_offset = None
-            pos = self.pos()
-            self.position_changed.emit(pos.x(), pos.y())
+            if not self.ensure_on_screen(emit_if_moved=True):
+                pos = self.pos()
+                self.position_changed.emit(pos.x(), pos.y())
